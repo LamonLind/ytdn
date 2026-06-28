@@ -293,8 +293,10 @@ def ensure_crop_preview_assets(download_id, file_path, media_info):
     safe_download_id = normalize_download_id(download_id)
     preview_root = os.path.join('/tmp', 'ytdn_crop_preview')
     os.makedirs(preview_root, exist_ok=True)
-    preview_dir = os.path.join(preview_root, safe_download_id)
-    os.makedirs(preview_dir, exist_ok=True)
+    existing_assets = crop_preview_assets.get(safe_download_id) or {}
+    preview_dir = existing_assets.get('dir')
+    if not preview_dir or not os.path.isdir(preview_dir):
+        preview_dir = tempfile.mkdtemp(prefix='crop_preview_', dir=preview_root)
 
     poster_path = os.path.join(preview_dir, 'poster.jpg')
     preview_stream_path = os.path.join(preview_dir, 'preview.mp4')
@@ -988,8 +990,8 @@ def crop_preview(file_id):
             'poster_url': f'/crop_preview_asset/{safe_file_id}/poster' if assets.get('poster') else None,
             'waveform_url': f'/crop_preview_asset/{safe_file_id}/waveform' if assets.get('waveform') else None
         })
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except ValueError:
+        return jsonify({'error': 'Invalid file id'}), 400
     except Exception:
         return jsonify({'error': 'Failed to prepare crop preview'}), 500
 
@@ -997,8 +999,8 @@ def crop_preview(file_id):
 def crop_preview_stream(file_id):
     try:
         safe_file_id = normalize_download_id(file_id)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except ValueError:
+        return jsonify({'error': 'Invalid file id'}), 400
     assets = crop_preview_assets.get(safe_file_id) or {}
     preview_stream = assets.get('preview_stream')
     if preview_stream and os.path.exists(preview_stream):
@@ -1016,8 +1018,8 @@ def crop_preview_stream(file_id):
 def crop_preview_asset(file_id, asset_type):
     try:
         safe_file_id = normalize_download_id(file_id)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except ValueError:
+        return jsonify({'error': 'Invalid file id'}), 400
     assets = crop_preview_assets.get(safe_file_id) or {}
     key = 'poster' if asset_type == 'poster' else 'waveform' if asset_type == 'waveform' else None
     if not key:
@@ -1118,8 +1120,8 @@ def crop_media():
                 pass
 
         return response
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
+    except ValueError:
+        return jsonify({'error': 'Invalid request data'}), 400
     except Exception:
         return jsonify({'error': 'Unable to process crop request'}), 500
 
