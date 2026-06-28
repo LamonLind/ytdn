@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, jsonify, send_file
-import yt_dlp
+import subprocess
+import json
 import os
 import tempfile
 import threading
@@ -10,7 +11,6 @@ import glob
 import shutil
 import re
 import time
-import json
 import mimetypes
 from urllib.parse import urlparse, parse_qs, urlunparse
 import requests
@@ -31,6 +31,16 @@ os.makedirs(COOKIES_FOLDER, exist_ok=True)
 # Create downloads directory
 DOWNLOADS_DIR = 'downloads'
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+
+# Path to yt-dlp executable
+YT_DLP_PATH = '/usr/local/bin/yt-dlp'
+
+# Try to find yt-dlp if not at default location
+if not os.path.exists(YT_DLP_PATH):
+    import shutil
+    yt_dlp_path = shutil.which('yt-dlp')
+    if yt_dlp_path:
+        YT_DLP_PATH = yt_dlp_path
 
 FASTSTART_ARGS = ['-movflags', '+faststart']
 MP4_SAFE_ARGS = ['-c:v', 'libx264', '-profile:v', 'high', '-level', '4.0', '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-pix_fmt', 'yuv420p']
@@ -206,57 +216,20 @@ def get_format_sort_for_platform(platform):
 def needs_h264_conversion(platform, format_type):
     return platform_requires_h264(platform) and format_type != 'audio'
 
-def build_video_format_string(format_id, output_format, platform=None):
-    """Build a resilient yt-dlp format string that keeps audio/video together"""
-    if format_id in ['best', 'worst']:
-        return format_id
-    prefers_h264 = platform_requires_h264(platform)
-    if prefers_h264:
-        preferred_videos = [
-            f"{format_id}[ext=mp4][vcodec^=avc1]",
-            f"{format_id}[vcodec^=avc1]",
-            "bestvideo[ext=mp4][vcodec^=avc1]",
-            "bestvideo[vcodec^=avc1]",
-            "bestvideo"
-        ]
-        preferred_audios = [
-            "bestaudio[ext=m4a]",
-            "bestaudio[acodec^=mp4a]",
-            "bestaudio[acodec^=aac]",
-            "bestaudio"
-        ]
-        return f"{'/'.join(preferred_videos)}+{'/'.join(preferred_audios)}/best"
-    if output_format == 'mp4':
-        # Prefer MP4-friendly video/audio combos to avoid incompatible merges (e.g., webm audio)
-        preferred_videos = [
-            f"{format_id}[ext=mp4][vcodec^=avc1]",
-            "bestvideo[ext=mp4][vcodec^=avc1]",
-            "bestvideo[vcodec^=avc1]"
-        ]
-        preferred_audios = [
-            "bestaudio[ext=m4a]",
-            "bestaudio[acodec^=mp4a]",
-            "bestaudio[acodec^=aac]"
-        ]
-        fallback_parts = [
-            "bestvideo[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]",
-            "best[ext=mp4]",
-            "best"
-        ]
-        fallback_combo = "/".join(fallback_parts)
-        preferred_video_combo = "/".join(preferred_videos)
-        preferred_audio_combo = "/".join(preferred_audios)
-        preferred_combo = f"{preferred_video_combo}+{preferred_audio_combo}"
-        return f"{preferred_combo}/{fallback_combo}"
-    fallback_combo = f"bestvideo[ext={output_format}]+bestaudio/bestvideo+bestaudio"
-    return f'{format_id}+bestaudio/{fallback_combo}'
-
 def get_mime_type(file_path):
     ext = os.path.splitext(file_path)[1].lower().lstrip('.')
     return ALLOWED_MIME_TYPES.get(ext) or (mimetypes.guess_type(file_path)[0] or 'application/octet-stream')
 
 def is_valid_download_id(download_id):
     return bool(re.fullmatch(r'[a-f0-9\-]{32,36}', str(download_id)))
+
+def check_ffmpeg():
+    """Check if ffmpeg is available"""
+    try:
+        result = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True, timeout=5)
+        return result.returncode == 0
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return False
 
 @app.route('/')
 def index():
@@ -303,110 +276,124 @@ def get_formats():
                 'description': ''
             })
         
-        # Configure yt-dlp options for format extraction
-        ydl_opts = {
-            'quiet': True,
-            'no_warnings': True,
-            'extract_flat': False,
-            'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-            },
-        }
+        # Use yt-dlp command line to get formats
+        cmd = [YT_DLP_PATH, '-J', '--flat-playlist', '--no-warnings']
         
         # Add cookies if available
         if cookies_file:
             cookies_path = os.path.join(app.config['COOKIES_FOLDER'], cookies_file)
             if os.path.exists(cookies_path):
-                ydl_opts['cookiefile'] = cookies_path
+                cmd.extend(['--cookies', cookies_path])
         
-        if platform == 'terabox':
-            ydl_opts['http_headers']['Referer'] = url
+        cmd.append(url)
         
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            try:
-                # Extract info without downloading
-                info = ydl.extract_info(url, download=False)
+        # Run yt-dlp to get video info
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        
+        if result.returncode != 0:
+            error_msg = result.stderr
+            if "Private video" in error_msg:
+                error_msg = "This video is private. Try using a cookies file to access it."
+            elif "Video unavailable" in error_msg:
+                error_msg = "This video is unavailable or has been removed."
+            elif "Sign in to confirm your age" in error_msg:
+                error_msg = "Age-restricted content. Please use a cookies file from a logged-in session."
+            return jsonify({'error': f'Extraction failed: {error_msg}'}), 400
+        
+        # Parse the JSON output
+        info = json.loads(result.stdout)
+        
+        # If it's a playlist, get the first entry
+        if 'entries' in info and info['entries']:
+            info = info['entries'][0]
+        
+        # Now get detailed format information
+        formats_cmd = [YT_DLP_PATH, '-J', '--no-warnings']
+        if cookies_file:
+            cookies_path = os.path.join(app.config['COOKIES_FOLDER'], cookies_file)
+            if os.path.exists(cookies_path):
+                formats_cmd.extend(['--cookies', cookies_path])
+        formats_cmd.append(url)
+        
+        formats_result = subprocess.run(formats_cmd, capture_output=True, text=True, timeout=30)
+        
+        if formats_result.returncode == 0:
+            detailed_info = json.loads(formats_result.stdout)
+            if 'entries' in detailed_info and detailed_info['entries']:
+                detailed_info = detailed_info['entries'][0]
+            info = detailed_info
+        
+        # Organize formats
+        video_formats = []
+        audio_formats = []
+        
+        if 'formats' in info:
+            for fmt in info['formats']:
+                # Skip formats without proper IDs
+                if not fmt.get('format_id'):
+                    continue
                 
-                if not info:
-                    return jsonify({'error': 'Could not extract video information'}), 400
+                format_info = {
+                    'format_id': fmt['format_id'],
+                    'ext': fmt.get('ext', ''),
+                    'filesize_approx': fmt.get('filesize_approx') or fmt.get('filesize'),
+                    'format_note': fmt.get('format_note', ''),
+                    'quality': fmt.get('quality', 0)
+                }
                 
-                # Organize formats
-                video_formats = []
-                audio_formats = []
+                # Check if it's a video format (has video codec and height)
+                if fmt.get('vcodec') != 'none' and fmt.get('height'):
+                    format_info.update({
+                        'height': fmt.get('height'),
+                        'width': fmt.get('width'),
+                        'fps': fmt.get('fps'),
+                        'vcodec': fmt.get('vcodec'),
+                        'acodec': fmt.get('acodec', 'none')
+                    })
+                    video_formats.append(format_info)
                 
-                if 'formats' in info:
-                    for fmt in info['formats']:
-                        # Skip formats without proper IDs
-                        if not fmt.get('format_id'):
-                            continue
-                        
-                        format_info = {
-                            'format_id': fmt['format_id'],
-                            'ext': fmt.get('ext', ''),
-                            'filesize_approx': fmt.get('filesize_approx') or fmt.get('filesize'),
-                            'format_note': fmt.get('format_note', ''),
-                            'quality': fmt.get('quality', 0)
-                        }
-                        
-                        # Check if it's a video format (has video codec and height)
-                        if fmt.get('vcodec') != 'none' and fmt.get('height'):
-                            format_info.update({
-                                'height': fmt.get('height'),
-                                'width': fmt.get('width'),
-                                'fps': fmt.get('fps'),
-                                'vcodec': fmt.get('vcodec'),
-                                'acodec': fmt.get('acodec', 'none')
-                            })
-                            video_formats.append(format_info)
-                        
-                        # Check if it's an audio format (has audio codec but no video)
-                        elif fmt.get('acodec') != 'none' and fmt.get('vcodec') == 'none':
-                            format_info.update({
-                                'acodec': fmt.get('acodec'),
-                                'abr': fmt.get('abr'),  # Audio bitrate
-                                'asr': fmt.get('asr')   # Audio sample rate
-                            })
-                            audio_formats.append(format_info)
-                
-                # Sort video formats by quality (height) descending
-                video_formats.sort(key=lambda x: (x.get('height', 0), x.get('fps', 0)), reverse=True)
-                
-                # Sort audio formats by bitrate descending
-                audio_formats.sort(key=lambda x: x.get('abr', 0), reverse=True)
-                
-                # If no separate audio formats found, create some basic options
-                if not audio_formats and video_formats:
-                    audio_formats = [
-                        {
-                            'format_id': 'bestaudio',
-                            'ext': 'best',
-                            'format_note': 'Best Available Audio',
-                            'abr': None,
-                            'acodec': 'best'
-                        }
-                    ]
-                
-                return jsonify({
-                    'title': info.get('title', 'Unknown'),
-                    'duration': info.get('duration'),
-                    'uploader': info.get('uploader'),
-                    'video_formats': video_formats[:30],  # Limit to top 30 formats
-                    'audio_formats': audio_formats[:15],  # Limit to top 15 formats
-                    'thumbnail': info.get('thumbnail'),
-                    'view_count': info.get('view_count'),
-                    'description': info.get('description', '')[:500] if info.get('description') else ''
-                })
-                
-            except yt_dlp.utils.ExtractorError as e:
-                error_msg = str(e)
-                if "Private video" in error_msg:
-                    error_msg = "This video is private. Try using a cookies file to access it."
-                elif "Video unavailable" in error_msg:
-                    error_msg = "This video is unavailable or has been removed."
-                elif "Sign in to confirm your age" in error_msg:
-                    error_msg = "Age-restricted content. Please use a cookies file from a logged-in session."
-                return jsonify({'error': f'Extraction failed: {error_msg}'}), 400
-                
+                # Check if it's an audio format (has audio codec but no video)
+                elif fmt.get('acodec') != 'none' and fmt.get('vcodec') == 'none':
+                    format_info.update({
+                        'acodec': fmt.get('acodec'),
+                        'abr': fmt.get('abr'),  # Audio bitrate
+                        'asr': fmt.get('asr')   # Audio sample rate
+                    })
+                    audio_formats.append(format_info)
+        
+        # Sort video formats by quality (height) descending
+        video_formats.sort(key=lambda x: (x.get('height', 0), x.get('fps', 0)), reverse=True)
+        
+        # Sort audio formats by bitrate descending
+        audio_formats.sort(key=lambda x: x.get('abr', 0), reverse=True)
+        
+        # If no separate audio formats found, create some basic options
+        if not audio_formats and video_formats:
+            audio_formats = [
+                {
+                    'format_id': 'bestaudio',
+                    'ext': 'best',
+                    'format_note': 'Best Available Audio',
+                    'abr': None,
+                    'acodec': 'best'
+                }
+            ]
+        
+        return jsonify({
+            'title': info.get('title', 'Unknown'),
+            'duration': info.get('duration'),
+            'uploader': info.get('uploader'),
+            'video_formats': video_formats[:30],  # Limit to top 30 formats
+            'audio_formats': audio_formats[:15],  # Limit to top 15 formats
+            'thumbnail': info.get('thumbnail'),
+            'view_count': info.get('view_count'),
+            'description': info.get('description', '')[:500] if info.get('description') else ''
+        })
+        
+    except subprocess.TimeoutExpired:
+        return jsonify({'error': 'Request timed out'}), 400
+    except json.JSONDecodeError as e:
+        return jsonify({'error': f'Failed to parse video info: {str(e)}'}), 400
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -450,13 +437,25 @@ def download_video():
         return jsonify({'error': str(e)}), 500
 
 def perform_download(download_id, url, format_type, format_id, output_format, cookies_file):
+    """Perform the actual download with improved error handling"""
     # Use a shorter temp directory
     temp_dir = tempfile.mkdtemp(dir='/tmp')
     try:
         platform = get_platform_from_url(url)
+        
+        # Check ffmpeg availability for video downloads
+        if format_type == 'video' and not check_ffmpeg():
+            download_progress[download_id] = {
+                'status': 'error',
+                'error': 'ffmpeg is not installed. Please install ffmpeg to download videos. For audio-only downloads, select audio format.'
+            }
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
+        
         if needs_h264_conversion(platform, format_type) and output_format != 'mp4':
             output_format = 'mp4'
             print(f"Forcing MP4 output for {platform} to maintain playback compatibility")
+        
         if platform == 'terabox':
             cookies_path = os.path.join(app.config['COOKIES_FOLDER'], cookies_file) if cookies_file else None
             info = get_terabox_file_info(url, cookies_path)
@@ -467,6 +466,7 @@ def perform_download(download_id, url, format_type, format_id, output_format, co
                 }
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 return
+            
             session = requests.Session()
             if info.get('cookies'):
                 session.cookies.update(info['cookies'])
@@ -480,6 +480,7 @@ def perform_download(download_id, url, format_type, format_id, output_format, co
                 }
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 return
+            
             original_name = info.get('filename') or 'terabox_file'
             safe_filename = sanitize_filename(original_name)
             temp_file_path = os.path.join(temp_dir, safe_filename)
@@ -506,6 +507,7 @@ def perform_download(download_id, url, format_type, format_id, output_format, co
                         'percent': percent,
                         'speed': speed
                     }
+            
             target_path = os.path.join(DOWNLOADS_DIR, safe_filename)
             if os.path.exists(target_path):
                 name, ext = os.path.splitext(safe_filename)
@@ -513,6 +515,7 @@ def perform_download(download_id, url, format_type, format_id, output_format, co
                 while os.path.exists(target_path):
                     target_path = os.path.join(DOWNLOADS_DIR, f"{name}_{download_id}_{counter}{ext}")
                     counter += 1
+            
             moved = False
             try:
                 shutil.move(temp_file_path, target_path)
@@ -521,9 +524,11 @@ def perform_download(download_id, url, format_type, format_id, output_format, co
             except (OSError, shutil.Error):
                 target_path = temp_file_path
                 safe_filename = os.path.basename(temp_file_path)
+            
             if moved and temp_dir and os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 temp_dir = None
+            
             download_progress[download_id] = {
                 'status': 'finished',
                 'filename': safe_filename,
@@ -533,211 +538,240 @@ def perform_download(download_id, url, format_type, format_id, output_format, co
                 'completed_at': time.time()
             }
             return
-        # Use simple filename pattern for download to avoid long paths
-        simple_pattern = os.path.join(temp_dir, f'dl_{download_id[:8]}.%(ext)s')
         
-        # Configure yt-dlp options
-        ydl_opts = {
-            'outtmpl': simple_pattern,
-            'progress_hooks': [ProgressHook(download_id).hook],
-            'extract_flat': False,
-            'writethumbnail': False,
-            'writeinfojson': False,
-            'ignoreerrors': False,
-            'no_warnings': False,
-            'merge_output_format': output_format,
-            'prefer_ffmpeg': True,
-            'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-            },
-            'extractor_retries': 3,
-            'retries': 3,
-        }
-        sort_rules = get_format_sort_for_platform(platform)
-        if sort_rules and format_type != 'audio':
-            ydl_opts['format_sort'] = sort_rules
+        # Build output template
+        output_template = os.path.join(temp_dir, f'dl_{download_id[:8]}.%(ext)s')
+        
+        # Build yt-dlp command
+        cmd = [YT_DLP_PATH]
+        
+        # Add output template
+        cmd.extend(['-o', output_template])
+        
+        # SIMPLIFIED FORMAT SELECTION - More reliable
+        if format_type == 'audio':
+            if format_id == 'bestaudio':
+                cmd.extend(['-f', 'bestaudio/best'])
+            else:
+                cmd.extend(['-f', format_id])
+            
+            # Add audio extraction if needed
+            if output_format in ['mp3', 'flac', 'm4a', 'wav', 'ogg', 'aac', 'wma', 'opus']:
+                cmd.extend(['-x', '--audio-format', output_format, '--audio-quality', '192K'])
+        else:
+            # SIMPLIFIED VIDEO DOWNLOAD - More reliable approach
+            if format_id and format_id != 'best':
+                # Use specific format if provided
+                if '+' in format_id:
+                    # Already a combined format
+                    cmd.extend(['-f', format_id])
+                else:
+                    # Try to get best quality with audio
+                    cmd.extend(['-f', f'{format_id}+bestaudio/best'])
+            else:
+                # Default to best quality with MP4 preference
+                if output_format == 'mp4':
+                    cmd.extend(['-f', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'])
+                else:
+                    cmd.extend(['-f', 'bestvideo+bestaudio/best'])
+            
+            # Add recode if needed
+            if output_format in ['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', '3gp']:
+                cmd.extend(['--recode-video', output_format])
         
         # Add cookies if available
         if cookies_file:
             cookies_path = os.path.join(app.config['COOKIES_FOLDER'], cookies_file)
             if os.path.exists(cookies_path):
-                ydl_opts['cookiefile'] = cookies_path
+                cmd.extend(['--cookies', cookies_path])
                 print(f"Using cookies from: {cookies_path}")
         
-        if platform == 'terabox':
-            ydl_opts['http_headers']['Referer'] = url
+        # Add essential options
+        cmd.extend([
+            '--no-warnings',
+            '--no-progress',
+            '--embed-metadata',
+            '--add-metadata'
+        ])
         
-        # Set the format based on user selection
-        if format_type == 'audio':
-            if format_id == 'bestaudio':
-                ydl_opts['format'] = 'bestaudio/best'
-            else:
-                ydl_opts['format'] = format_id
+        # Add user agent
+        cmd.extend(['--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'])
+        
+        # Add retries
+        cmd.extend(['--retries', '5', '--fragment-retries', '5', '--sleep-interval', '2'])
+        
+        # Add merge output format - only if not recoding
+        if format_type == 'video' and output_format not in ['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', '3gp']:
+            cmd.extend(['--merge-output-format', output_format])
+        
+        # Add URL
+        cmd.append(url)
+        
+        print(f"Running command: {' '.join(cmd)}")
+        
+        # Run yt-dlp as subprocess
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1
+        )
+        
+        # Monitor progress from stderr
+        stderr_output = []
+        while True:
+            line = process.stderr.readline()
+            if not line and process.poll() is not None:
+                break
             
-            # Set up audio post-processing
-            postprocessors = []
-            if output_format in ['mp3', 'flac', 'm4a', 'wav', 'ogg', 'aac', 'wma', 'opus']:
-                postprocessors.append({
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': output_format,
-                    'preferredquality': '192',
-                })
+            stderr_output.append(line)
             
-            if postprocessors:
-                ydl_opts['postprocessors'] = postprocessors
+            # Parse progress from yt-dlp output
+            if '[download]' in line and '%' in line:
+                # Extract percentage
+                percent_match = re.search(r'(\d+\.?\d*)%', line)
+                speed_match = re.search(r'at\s+([\d\.]+\s*[KM]?B/s)', line)
                 
-        else:  # video
-            # For video downloads, ensure we get both video and audio
-            ydl_opts['format'] = build_video_format_string(format_id, output_format, platform)
-            
-            # Set up video post-processing for format conversion
-            postprocessors = []
-            convertor_entry = None
-            has_convertor = False
-            if output_format in ['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', '3gp']:
-                convertor_entry = {
-                    'key': 'FFmpegVideoConvertor',
-                    'preferedformat': output_format,
-                }
-                postprocessors.append(convertor_entry)
-                has_convertor = True
-            
-            # Always add metadata and ensure proper encoding for compatibility
-            postprocessors.append({
-                'key': 'FFmpegMetadata',
-                'add_metadata': True,
-            })
-            if needs_h264_conversion(platform, format_type) and not has_convertor:
-                convertor_entry = {
-                    'key': 'FFmpegVideoConvertor',
-                    'preferedformat': output_format,
-                }
-                postprocessors.insert(0, convertor_entry)
-                has_convertor = True
-            
-            if postprocessors:
-                ydl_opts['postprocessors'] = postprocessors
-                if has_convertor:
-                    ffmpeg_args = list(FASTSTART_ARGS)
-                    if output_format == 'mp4':
-                        ffmpeg_args.extend(MP4_SAFE_ARGS)
-                    ydl_opts['postprocessor_args'] = {'FFmpegVideoConvertor': ffmpeg_args}
+                if percent_match:
+                    percent = f"{percent_match.group(1)}%"
+                    speed = speed_match.group(1) if speed_match else 'N/A'
+                    download_progress[download_id] = {
+                        'status': 'downloading',
+                        'percent': percent,
+                        'speed': speed
+                    }
+            elif 'ERROR' in line:
+                print(f"Error line: {line.strip()}")
         
-        # Download the video
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        # Check return code
+        if process.returncode != 0:
+            error_output = ''.join(stderr_output)[-1000:]  # Last 1000 chars
+            print(f"Download failed with return code {process.returncode}")
+            print(f"Error output: {error_output}")
+            
+            # Provide more helpful error messages
+            if "ffmpeg" in error_output.lower() and ("not found" in error_output.lower() or "not installed" in error_output.lower()):
+                error_msg = "ffmpeg is not installed or not in PATH. Please install ffmpeg to merge video and audio streams."
+            elif "requested format" in error_output.lower():
+                error_msg = "The selected format is not available. Try a different format."
+            elif "private" in error_output.lower():
+                error_msg = "This video is private. Please use cookies from an authenticated session."
+            elif "age" in error_output.lower() and "restricted" in error_output.lower():
+                error_msg = "This content is age-restricted. Please use cookies from a logged-in account."
+            else:
+                error_msg = f'Download failed: {error_output[:300]}'
+            
+            download_progress[download_id] = {
+                'status': 'error',
+                'error': error_msg
+            }
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
+        
+        # Wait for any post-processing to complete
+        time.sleep(2)
+        
+        # Find the downloaded file
+        files = [f for f in os.listdir(temp_dir) if os.path.isfile(os.path.join(temp_dir, f))]
+        
+        # Also check for files with extension matching output_format
+        if files:
+            # Sort by modification time to get the latest file
+            files.sort(key=lambda x: os.path.getmtime(os.path.join(temp_dir, x)), reverse=True)
+            
+            # Get title for filename
+            title = "video"
+            info_cmd = [YT_DLP_PATH, '-J', '--no-warnings', '--playlist-items', '1']
+            if cookies_file:
+                cookies_path = os.path.join(app.config['COOKIES_FOLDER'], cookies_file)
+                if os.path.exists(cookies_path):
+                    info_cmd.extend(['--cookies', cookies_path])
+            info_cmd.append(url)
+            
             try:
-                # First, try to extract info to validate the URL
-                info = ydl.extract_info(url, download=False)
-                if not info:
+                info_result = subprocess.run(info_cmd, capture_output=True, text=True, timeout=10)
+                if info_result.returncode == 0:
+                    info = json.loads(info_result.stdout)
+                    if 'entries' in info and info['entries']:
+                        info = info['entries'][0]
+                    title = info.get('title', 'video')
+            except:
+                pass
+            
+            downloaded_file = files[0]
+            original_file_path = os.path.join(temp_dir, downloaded_file)
+            safe_filename = get_safe_filename(title, format_type, output_format)
+            final_file_path = os.path.join(temp_dir, safe_filename)
+            
+            # Rename to the proper filename
+            if os.path.exists(original_file_path):
+                try:
+                    if original_file_path != final_file_path:
+                        os.rename(original_file_path, final_file_path)
+                except OSError:
+                    # If rename fails, just use the original file
+                    final_file_path = original_file_path
+                    safe_filename = downloaded_file
+                
+                # Verify the file exists and is accessible
+                if os.path.exists(final_file_path) and os.path.getsize(final_file_path) > 0:
+                    target_path = os.path.join(DOWNLOADS_DIR, safe_filename)
+                    if os.path.exists(target_path):
+                        name, ext = os.path.splitext(safe_filename)
+                        counter = 1
+                        while os.path.exists(target_path):
+                            target_path = os.path.join(DOWNLOADS_DIR, f"{name}_{download_id}_{counter}{ext}")
+                            counter += 1
+                    target_name = os.path.basename(target_path)
+                    moved = False
+                    try:
+                        shutil.move(final_file_path, target_path)
+                        final_file_path = target_path
+                        safe_filename = target_name
+                        moved = True
+                    except Exception as move_err:
+                        print(f"Move failed for {final_file_path} -> {target_path}: {move_err}")
+                        safe_filename = os.path.basename(final_file_path)
+                    
+                    if moved and temp_dir and os.path.exists(temp_dir):
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                        temp_dir = None
+                    
+                    download_progress[download_id] = {
+                        'status': 'finished',
+                        'filename': safe_filename,
+                        'file_path': final_file_path,
+                        'temp_dir': temp_dir,
+                        'format_id': format_id,
+                        'completed_at': time.time()
+                    }
+                else:
                     download_progress[download_id] = {
                         'status': 'error',
-                        'error': 'Could not extract video information'
+                        'error': 'File was created but is empty or inaccessible'
                     }
-                    return
-                
-                # Get the title for filename
-                title = info.get('title', 'video')
-                safe_filename = get_safe_filename(title, format_type, output_format)
-                
-                # Now perform the actual download
-                result = ydl.extract_info(url, download=True)
-                
-                if result:
-                    # Wait a moment for any post-processing to complete
-                    time.sleep(2)
-                    
-                    # Find the downloaded file
-                    files = [f for f in os.listdir(temp_dir) if os.path.isfile(os.path.join(temp_dir, f))]
-                    if files:
-                        # Sort by modification time to get the latest file
-                        files.sort(key=lambda x: os.path.getmtime(os.path.join(temp_dir, x)), reverse=True)
-                        downloaded_file = files[0]
-                        original_file_path = os.path.join(temp_dir, downloaded_file)
-                        final_file_path = os.path.join(temp_dir, safe_filename)
-                        
-                        # Rename to the proper filename
-                        if os.path.exists(original_file_path):
-                            try:
-                                if original_file_path != final_file_path:
-                                    os.rename(original_file_path, final_file_path)
-                            except OSError:
-                                # If rename fails, just use the original file
-                                final_file_path = original_file_path
-                                safe_filename = downloaded_file
-                            
-                            # Verify the file exists and is accessible
-                            if os.path.exists(final_file_path) and os.path.getsize(final_file_path) > 0:
-                                target_path = os.path.join(DOWNLOADS_DIR, safe_filename)
-                                if os.path.exists(target_path):
-                                    name, ext = os.path.splitext(safe_filename)
-                                    counter = 1
-                                    while os.path.exists(target_path):
-                                        target_path = os.path.join(DOWNLOADS_DIR, f"{name}_{download_id}_{counter}{ext}")
-                                        counter += 1
-                                target_name = os.path.basename(target_path)
-                                moved = False
-                                try:
-                                    shutil.move(final_file_path, target_path)
-                                    final_file_path = target_path
-                                    safe_filename = target_name
-                                    moved = True
-                                except Exception as move_err:
-                                    print(f"Move failed for {final_file_path} -> {target_path}: {move_err}")
-                                    safe_filename = os.path.basename(final_file_path)
-
-                                if moved and temp_dir and os.path.exists(temp_dir):
-                                    shutil.rmtree(temp_dir, ignore_errors=True)
-                                    temp_dir = None
-
-                                download_progress[download_id] = {
-                                    'status': 'finished',
-                                    'filename': safe_filename,
-                                    'file_path': final_file_path,
-                                    'temp_dir': temp_dir,
-                                    'format_id': format_id,
-                                    'completed_at': time.time()
-                                }
-                            else:
-                                download_progress[download_id] = {
-                                    'status': 'error',
-                                    'error': 'File was created but is empty or inaccessible'
-                                }
-                        else:
-                            download_progress[download_id] = {
-                                'status': 'error',
-                                'error': 'Download completed but file not found'
-                            }
-                    else:
-                        download_progress[download_id] = {
-                            'status': 'error',
-                            'error': 'Download completed but no files found'
-                        }
-                
-            except yt_dlp.utils.ExtractorError as e:
-                error_msg = str(e)
-                if "Private video" in error_msg:
-                    error_msg = "This video is private. Try using a cookies file to access it."
-                elif "Video unavailable" in error_msg:
-                    error_msg = "This video is unavailable or has been removed."
-                elif "Sign in to confirm your age" in error_msg:
-                    error_msg = "Age-restricted content. Please use a cookies file from a logged-in session."
-                elif "format is not available" in error_msg.lower():
-                    error_msg = f"Requested format is not available for this video."
+            else:
                 download_progress[download_id] = {
                     'status': 'error',
-                    'error': f'Extraction failed: {error_msg}'
+                    'error': 'Download completed but file not found'
                 }
-                shutil.rmtree(temp_dir, ignore_errors=True)
-                
-            except Exception as e:
-                error_msg = str(e)
-                download_progress[download_id] = {
-                    'status': 'error',
-                    'error': f'Download error: {error_msg}'
-                }
-                shutil.rmtree(temp_dir, ignore_errors=True)
+        else:
+            download_progress[download_id] = {
+                'status': 'error',
+                'error': 'Download completed but no files found'
+            }
             
+    except subprocess.TimeoutExpired:
+        download_progress[download_id] = {
+            'status': 'error',
+            'error': 'Download timed out'
+        }
+        if 'temp_dir' in locals() and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         download_progress[download_id] = {
             'status': 'error',
             'error': str(e)
@@ -789,6 +823,7 @@ def download_file(download_id):
                 if temp_dir and os.path.exists(temp_dir):
                     shutil.rmtree(temp_dir)
                 if download_id in download_progress:
+                    # Don't delete immediately, mark for cleanup
                     download_progress[download_id]['temp_dir'] = None
             except Exception as cleanup_err:
                 print(f"Cleanup error for {download_id}: {cleanup_err}")
@@ -844,7 +879,8 @@ def cleanup_old_files():
                         if file_age > 86400:  # 24 hours
                             to_remove.append(download_id)
                             try:
-                                os.remove(file_path)
+                                if file_path and os.path.exists(file_path):
+                                    os.remove(file_path)
                             except Exception:
                                 pass
                             temp_dir = progress.get('temp_dir')
@@ -864,9 +900,41 @@ cleanup_thread.start()
 
 if __name__ == '__main__':
     # Print available cookie files
-    print("Available cookie files:")
-    for file_path in glob.glob(os.path.join(COOKIES_FOLDER, '*.txt')):
-        filename = os.path.basename(file_path)
-        print(f"  - {filename}")
+    print("=" * 60)
+    print("Video Downloader Server Starting...")
+    print("=" * 60)
+    
+    print("\nAvailable cookie files:")
+    cookie_files = glob.glob(os.path.join(COOKIES_FOLDER, '*.txt'))
+    if cookie_files:
+        for file_path in cookie_files:
+            filename = os.path.basename(file_path)
+            print(f"  ✓ {filename}")
+    else:
+        print("  No cookie files found. Some platforms may not work.")
+    
+    # Verify yt-dlp is available
+    try:
+        result = subprocess.run([YT_DLP_PATH, '--version'], capture_output=True, text=True)
+        if result.returncode == 0:
+            print(f"\n✓ Using yt-dlp version: {result.stdout.strip()}")
+        else:
+            print(f"\n✗ Warning: yt-dlp not found at {YT_DLP_PATH}")
+    except:
+        print(f"\n✗ Warning: Could not run yt-dlp at {YT_DLP_PATH}")
+    
+    # Check ffmpeg
+    if check_ffmpeg():
+        print("✓ ffmpeg is available")
+    else:
+        print("✗ Warning: ffmpeg is not available. Video downloads may fail!")
+        print("  Install ffmpeg:")
+        print("    - Ubuntu/Debian: sudo apt-get install ffmpeg")
+        print("    - macOS: brew install ffmpeg")
+        print("    - Windows: Download from ffmpeg.org")
+    
+    print("\n" + "=" * 60)
+    print(f"Server running at: http://localhost:5003")
+    print("=" * 60)
     
     app.run(debug=True, host='0.0.0.0', port=5003)
