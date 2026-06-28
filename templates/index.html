@@ -932,8 +932,14 @@
             const video = document.getElementById('cropPreviewVideo');
             const audio = document.getElementById('cropPreviewAudio');
             const waveform = document.getElementById('cropWaveform');
+            const previewButton = document.getElementById('previewCropBtn');
             const videoButton = document.getElementById('downloadCropVideoBtn');
             const audioButton = document.getElementById('downloadCropAudioBtn');
+            const actionButtons = [previewButton, videoButton, audioButton];
+
+            cropSection.classList.remove('hidden');
+            setCropStatus('Preparing crop tools...');
+            actionButtons.forEach(btn => btn && (btn.disabled = true));
 
             try {
                 const response = await fetch(`/crop_preview/${encodeURIComponent(downloadId)}`);
@@ -974,8 +980,13 @@
 
                 videoButton.style.display = data.has_video ? '' : 'none';
                 audioButton.style.display = data.has_audio ? '' : 'none';
-                cropSection.classList.remove('hidden');
+                previewButton.style.display = (data.has_video || data.has_audio) ? '' : 'none';
+                actionButtons.forEach(btn => btn && (btn.disabled = false));
+                setCropStatus('');
             } catch (error) {
+                videoButton.style.display = 'none';
+                audioButton.style.display = 'none';
+                previewButton.style.display = 'none';
                 setCropStatus(error.message, 'error');
             }
         }
