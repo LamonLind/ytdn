@@ -224,6 +224,12 @@ def get_mime_type(file_path):
 def is_valid_download_id(download_id):
     return bool(re.fullmatch(r'[a-f0-9\-]{32,36}', str(download_id)))
 
+def normalize_download_id(download_id):
+    normalized = str(download_id or '').strip().lower()
+    if not is_valid_download_id(normalized):
+        raise ValueError('Invalid file id')
+    return normalized
+
 def check_ffmpeg():
     """Check if ffmpeg is available"""
     try:
@@ -284,9 +290,10 @@ def get_media_info(file_path):
     }
 
 def ensure_crop_preview_assets(download_id, file_path, media_info):
+    safe_download_id = normalize_download_id(download_id)
     preview_root = os.path.join('/tmp', 'ytdn_crop_preview')
     os.makedirs(preview_root, exist_ok=True)
-    preview_dir = os.path.join(preview_root, download_id)
+    preview_dir = os.path.join(preview_root, safe_download_id)
     os.makedirs(preview_dir, exist_ok=True)
 
     poster_path = os.path.join(preview_dir, 'poster.jpg')
@@ -321,13 +328,13 @@ def ensure_crop_preview_assets(download_id, file_path, media_info):
             waveform_path
         ], capture_output=True, text=True)
 
-    crop_preview_assets[download_id] = {
+    crop_preview_assets[safe_download_id] = {
         'dir': preview_dir,
         'poster': poster_path if os.path.exists(poster_path) else None,
         'preview_stream': preview_stream_path if os.path.exists(preview_stream_path) else None,
         'waveform': waveform_path if os.path.exists(waveform_path) else None
     }
-    return crop_preview_assets[download_id]
+    return crop_preview_assets[safe_download_id]
 
 @app.route('/')
 def index():
@@ -961,9 +968,8 @@ def play_file(download_id):
 @app.route('/crop_preview/<file_id>')
 def crop_preview(file_id):
     try:
-        if not is_valid_download_id(file_id):
-            return jsonify({'error': 'Invalid file id'}), 400
-        progress = download_progress.get(file_id)
+        safe_file_id = normalize_download_id(file_id)
+        progress = download_progress.get(safe_file_id)
         if not progress or progress.get('status') != 'finished':
             return jsonify({'error': 'File is not ready for cropping'}), 404
 
@@ -972,29 +978,33 @@ def crop_preview(file_id):
             return jsonify({'error': 'Source file not found'}), 404
 
         media_info = get_media_info(file_path)
-        assets = ensure_crop_preview_assets(file_id, file_path, media_info)
+        assets = ensure_crop_preview_assets(safe_file_id, file_path, media_info)
         return jsonify({
-            'file_id': file_id,
+            'file_id': safe_file_id,
             'duration': media_info.get('duration', 0.0),
             'has_video': media_info.get('has_video', False),
             'has_audio': media_info.get('has_audio', False),
-            'preview_stream_url': f'/crop_preview_stream/{file_id}' if assets.get('preview_stream') else f'/play_file/{file_id}',
-            'poster_url': f'/crop_preview_asset/{file_id}/poster' if assets.get('poster') else None,
-            'waveform_url': f'/crop_preview_asset/{file_id}/waveform' if assets.get('waveform') else None
+            'preview_stream_url': f'/crop_preview_stream/{safe_file_id}' if assets.get('preview_stream') else f'/play_file/{safe_file_id}',
+            'poster_url': f'/crop_preview_asset/{safe_file_id}/poster' if assets.get('poster') else None,
+            'waveform_url': f'/crop_preview_asset/{safe_file_id}/waveform' if assets.get('waveform') else None
         })
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception:
+        return jsonify({'error': 'Failed to prepare crop preview'}), 500
 
 @app.route('/crop_preview_stream/<file_id>')
 def crop_preview_stream(file_id):
-    if not is_valid_download_id(file_id):
-        return jsonify({'error': 'Invalid file id'}), 400
-    assets = crop_preview_assets.get(file_id) or {}
+    try:
+        safe_file_id = normalize_download_id(file_id)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    assets = crop_preview_assets.get(safe_file_id) or {}
     preview_stream = assets.get('preview_stream')
     if preview_stream and os.path.exists(preview_stream):
         return send_file(preview_stream, as_attachment=False, mimetype='video/mp4', conditional=True)
 
-    progress = download_progress.get(file_id)
+    progress = download_progress.get(safe_file_id)
     if not progress or progress.get('status') != 'finished':
         return jsonify({'error': 'Preview stream unavailable'}), 404
     file_path = progress.get('file_path')
@@ -1004,9 +1014,11 @@ def crop_preview_stream(file_id):
 
 @app.route('/crop_preview_asset/<file_id>/<asset_type>')
 def crop_preview_asset(file_id, asset_type):
-    if not is_valid_download_id(file_id):
-        return jsonify({'error': 'Invalid file id'}), 400
-    assets = crop_preview_assets.get(file_id) or {}
+    try:
+        safe_file_id = normalize_download_id(file_id)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    assets = crop_preview_assets.get(safe_file_id) or {}
     key = 'poster' if asset_type == 'poster' else 'waveform' if asset_type == 'waveform' else None
     if not key:
         return jsonify({'error': 'Invalid preview asset'}), 400
@@ -1022,12 +1034,13 @@ def crop_media():
         file_id = data.get('file_id')
         output_type = (data.get('output_type') or 'video').lower().strip()
 
-        if not file_id or not is_valid_download_id(file_id):
+        if not file_id:
             return jsonify({'error': 'A valid file_id is required'}), 400
+        safe_file_id = normalize_download_id(file_id)
         if output_type not in ('video', 'audio'):
             return jsonify({'error': 'output_type must be video or audio'}), 400
 
-        progress = download_progress.get(file_id)
+        progress = download_progress.get(safe_file_id)
         if not progress or progress.get('status') != 'finished':
             return jsonify({'error': 'File is not ready for cropping'}), 404
         file_path = progress.get('file_path')
@@ -1107,8 +1120,8 @@ def crop_media():
         return response
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except Exception:
+        return jsonify({'error': 'Unable to process crop request'}), 500
 
 # Cleanup function to remove old temporary files
 def cleanup_old_files():
