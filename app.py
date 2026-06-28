@@ -20,6 +20,7 @@ app = Flask(__name__)
 
 # Store download progress and file information
 download_progress = {}
+crop_preview_assets = {}
 
 # Configure cookies folder
 COOKIES_FOLDER = 'cookies'
@@ -230,6 +231,103 @@ def check_ffmpeg():
         return result.returncode == 0
     except (subprocess.SubprocessError, FileNotFoundError):
         return False
+
+def parse_time_value(value):
+    if value is None:
+        raise ValueError('Time value is required')
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            raise ValueError('Time value is required')
+        if ':' in text:
+            parts = text.split(':')
+            if len(parts) > 3:
+                raise ValueError('Invalid time format')
+            total = 0.0
+            for part in parts:
+                if not part.strip():
+                    raise ValueError('Invalid time format')
+                total = total * 60 + float(part)
+            seconds = total
+        else:
+            seconds = float(text)
+    if seconds < 0:
+        raise ValueError('Time cannot be negative')
+    return seconds
+
+def get_media_info(file_path):
+    probe_cmd = [
+        'ffprobe', '-v', 'error',
+        '-show_entries', 'format=duration',
+        '-show_streams',
+        '-of', 'json',
+        file_path
+    ]
+    result = subprocess.run(probe_cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError('Unable to inspect media file')
+    payload = json.loads(result.stdout or '{}')
+    streams = payload.get('streams') or []
+    has_video = any(stream.get('codec_type') == 'video' for stream in streams)
+    has_audio = any(stream.get('codec_type') == 'audio' for stream in streams)
+    duration = payload.get('format', {}).get('duration')
+    try:
+        duration = float(duration) if duration is not None else 0.0
+    except (TypeError, ValueError):
+        duration = 0.0
+    return {
+        'duration': max(duration, 0.0),
+        'has_video': has_video,
+        'has_audio': has_audio
+    }
+
+def ensure_crop_preview_assets(download_id, file_path, media_info):
+    preview_root = os.path.join('/tmp', 'ytdn_crop_preview')
+    os.makedirs(preview_root, exist_ok=True)
+    preview_dir = os.path.join(preview_root, download_id)
+    os.makedirs(preview_dir, exist_ok=True)
+
+    poster_path = os.path.join(preview_dir, 'poster.jpg')
+    preview_stream_path = os.path.join(preview_dir, 'preview.mp4')
+    waveform_path = os.path.join(preview_dir, 'waveform.png')
+
+    if media_info.get('has_video'):
+        if not os.path.exists(poster_path):
+            subprocess.run([
+                'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+                '-ss', '00:00:01', '-i', file_path, '-frames:v', '1',
+                '-vf', 'scale=960:-2',
+                poster_path
+            ], capture_output=True, text=True)
+        if not os.path.exists(preview_stream_path):
+            preview_duration = min(max(media_info.get('duration', 0.0), 1.0), 180.0)
+            subprocess.run([
+                'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+                '-i', file_path, '-t', f'{preview_duration:.3f}',
+                '-vf', 'scale=640:-2',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '34',
+                '-c:a', 'aac', '-b:a', '96k',
+                '-movflags', '+faststart',
+                preview_stream_path
+            ], capture_output=True, text=True)
+    elif media_info.get('has_audio') and not os.path.exists(waveform_path):
+        subprocess.run([
+            'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+            '-i', file_path,
+            '-filter_complex', 'aformat=channel_layouts=mono,showwavespic=s=1280x220:colors=667eea',
+            '-frames:v', '1',
+            waveform_path
+        ], capture_output=True, text=True)
+
+    crop_preview_assets[download_id] = {
+        'dir': preview_dir,
+        'poster': poster_path if os.path.exists(poster_path) else None,
+        'preview_stream': preview_stream_path if os.path.exists(preview_stream_path) else None,
+        'waveform': waveform_path if os.path.exists(waveform_path) else None
+    }
+    return crop_preview_assets[download_id]
 
 @app.route('/')
 def index():
@@ -860,6 +958,158 @@ def play_file(download_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+@app.route('/crop_preview/<file_id>')
+def crop_preview(file_id):
+    try:
+        if not is_valid_download_id(file_id):
+            return jsonify({'error': 'Invalid file id'}), 400
+        progress = download_progress.get(file_id)
+        if not progress or progress.get('status') != 'finished':
+            return jsonify({'error': 'File is not ready for cropping'}), 404
+
+        file_path = progress.get('file_path')
+        if not file_path or not os.path.exists(file_path):
+            return jsonify({'error': 'Source file not found'}), 404
+
+        media_info = get_media_info(file_path)
+        assets = ensure_crop_preview_assets(file_id, file_path, media_info)
+        return jsonify({
+            'file_id': file_id,
+            'duration': media_info.get('duration', 0.0),
+            'has_video': media_info.get('has_video', False),
+            'has_audio': media_info.get('has_audio', False),
+            'preview_stream_url': f'/crop_preview_stream/{file_id}' if assets.get('preview_stream') else f'/play_file/{file_id}',
+            'poster_url': f'/crop_preview_asset/{file_id}/poster' if assets.get('poster') else None,
+            'waveform_url': f'/crop_preview_asset/{file_id}/waveform' if assets.get('waveform') else None
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/crop_preview_stream/<file_id>')
+def crop_preview_stream(file_id):
+    if not is_valid_download_id(file_id):
+        return jsonify({'error': 'Invalid file id'}), 400
+    assets = crop_preview_assets.get(file_id) or {}
+    preview_stream = assets.get('preview_stream')
+    if preview_stream and os.path.exists(preview_stream):
+        return send_file(preview_stream, as_attachment=False, mimetype='video/mp4', conditional=True)
+
+    progress = download_progress.get(file_id)
+    if not progress or progress.get('status') != 'finished':
+        return jsonify({'error': 'Preview stream unavailable'}), 404
+    file_path = progress.get('file_path')
+    if not file_path or not os.path.exists(file_path):
+        return jsonify({'error': 'Preview stream unavailable'}), 404
+    return send_file(file_path, as_attachment=False, mimetype=get_mime_type(file_path), conditional=True)
+
+@app.route('/crop_preview_asset/<file_id>/<asset_type>')
+def crop_preview_asset(file_id, asset_type):
+    if not is_valid_download_id(file_id):
+        return jsonify({'error': 'Invalid file id'}), 400
+    assets = crop_preview_assets.get(file_id) or {}
+    key = 'poster' if asset_type == 'poster' else 'waveform' if asset_type == 'waveform' else None
+    if not key:
+        return jsonify({'error': 'Invalid preview asset'}), 400
+    asset_path = assets.get(key)
+    if not asset_path or not os.path.exists(asset_path):
+        return jsonify({'error': 'Preview asset not found'}), 404
+    return send_file(asset_path, as_attachment=False)
+
+@app.route('/crop', methods=['POST'])
+def crop_media():
+    try:
+        data = request.get_json(silent=True) or request.form or {}
+        file_id = data.get('file_id')
+        output_type = (data.get('output_type') or 'video').lower().strip()
+
+        if not file_id or not is_valid_download_id(file_id):
+            return jsonify({'error': 'A valid file_id is required'}), 400
+        if output_type not in ('video', 'audio'):
+            return jsonify({'error': 'output_type must be video or audio'}), 400
+
+        progress = download_progress.get(file_id)
+        if not progress or progress.get('status') != 'finished':
+            return jsonify({'error': 'File is not ready for cropping'}), 404
+        file_path = progress.get('file_path')
+        if not file_path or not os.path.exists(file_path):
+            return jsonify({'error': 'Source file not found'}), 404
+
+        media_info = get_media_info(file_path)
+        if output_type == 'video' and not media_info.get('has_video'):
+            return jsonify({'error': 'This file does not contain a video stream'}), 400
+        if output_type == 'audio' and not media_info.get('has_audio'):
+            return jsonify({'error': 'This file does not contain an audio stream'}), 400
+
+        start_time = parse_time_value(data.get('start_time'))
+        end_time = parse_time_value(data.get('end_time'))
+        if end_time <= start_time:
+            return jsonify({'error': 'End time must be greater than start time'}), 400
+        duration = media_info.get('duration', 0.0)
+        if duration > 0 and end_time > duration + 0.05:
+            return jsonify({'error': 'End time exceeds media duration'}), 400
+
+        if not check_ffmpeg():
+            return jsonify({'error': 'ffmpeg is required for cropping'}), 500
+
+        ext = 'mp4' if output_type == 'video' else 'mp3'
+        out_file = tempfile.NamedTemporaryFile(delete=False, suffix=f'.{ext}', dir='/tmp')
+        out_file.close()
+
+        cmd = [
+            'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+            '-ss', f'{start_time:.3f}', '-to', f'{end_time:.3f}',
+            '-i', file_path
+        ]
+        if output_type == 'video':
+            cmd.extend([
+                '-map', '0:v:0',
+                '-map', '0:a?',
+                '-c:v', 'libx264',
+                '-preset', 'veryfast',
+                '-crf', '23',
+                '-c:a', 'aac',
+                '-b:a', '192k',
+                '-movflags', '+faststart'
+            ])
+        else:
+            cmd.extend([
+                '-vn',
+                '-c:a', 'libmp3lame',
+                '-b:a', '192k'
+            ])
+        cmd.append(out_file.name)
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0 or not os.path.exists(out_file.name) or os.path.getsize(out_file.name) == 0:
+            if os.path.exists(out_file.name):
+                os.remove(out_file.name)
+            err = (result.stderr or 'Cropping failed').strip()
+            return jsonify({'error': f'Cropping failed: {err[:300]}'}), 500
+
+        source_name = os.path.splitext(progress.get('filename') or 'media')[0]
+        safe_source_name = sanitize_filename(source_name, max_length=80)
+        clip_name = f"{safe_source_name}_crop_{int(start_time)}_{int(end_time)}.{ext}"
+        response = send_file(
+            out_file.name,
+            as_attachment=True,
+            download_name=clip_name,
+            mimetype='video/mp4' if output_type == 'video' else 'audio/mpeg'
+        )
+
+        @response.call_on_close
+        def cleanup_clip():
+            try:
+                if os.path.exists(out_file.name):
+                    os.remove(out_file.name)
+            except Exception:
+                pass
+
+        return response
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
 # Cleanup function to remove old temporary files
 def cleanup_old_files():
     """Clean up old files from progress tracking"""
@@ -890,6 +1140,11 @@ def cleanup_old_files():
             for download_id in to_remove:
                 if download_id in download_progress:
                     del download_progress[download_id]
+                assets = crop_preview_assets.pop(download_id, None)
+                if assets:
+                    preview_dir = assets.get('dir')
+                    if preview_dir and os.path.exists(preview_dir):
+                        shutil.rmtree(preview_dir, ignore_errors=True)
                     
         except Exception as e:
             print(f"Cleanup error: {e}")

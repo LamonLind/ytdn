@@ -135,6 +135,130 @@
             border-radius: 8px;
             margin-top: 10px;
         }
+
+        .crop-section {
+            margin-top: 18px;
+            padding: 16px;
+            border: 1px solid #d8dce6;
+            border-radius: 10px;
+            background: #f9fbff;
+        }
+
+        .crop-preview {
+            margin-bottom: 14px;
+        }
+
+        .crop-preview video, .crop-preview audio, .crop-preview img {
+            width: 100%;
+            border-radius: 8px;
+            border: 1px solid #dfe5f1;
+            background: #fff;
+        }
+
+        .crop-ruler {
+            position: relative;
+            margin: 12px 0;
+            height: 52px;
+        }
+
+        .crop-track {
+            position: absolute;
+            top: 20px;
+            left: 0;
+            right: 0;
+            height: 8px;
+            background: #e2e8f5;
+            border-radius: 999px;
+        }
+
+        .crop-track-fill {
+            position: absolute;
+            top: 20px;
+            height: 8px;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #667eea, #764ba2);
+        }
+
+        .crop-ruler input[type="range"] {
+            position: absolute;
+            top: 11px;
+            left: 0;
+            width: 100%;
+            background: none;
+            pointer-events: none;
+            -webkit-appearance: none;
+            appearance: none;
+        }
+
+        .crop-ruler input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: #4a5ed8;
+            border: 2px solid #fff;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+            pointer-events: auto;
+            cursor: pointer;
+        }
+
+        .crop-ruler input[type="range"]::-moz-range-thumb {
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: #4a5ed8;
+            border: 2px solid #fff;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+            pointer-events: auto;
+            cursor: pointer;
+        }
+
+        .crop-input-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+            margin-top: 8px;
+        }
+
+        .crop-input-grid input {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ccd6ea;
+            border-radius: 8px;
+        }
+
+        .crop-actions {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px;
+            margin-top: 12px;
+        }
+
+        .crop-actions button {
+            padding: 10px 12px;
+            font-size: 14px;
+        }
+
+        .crop-status {
+            margin-top: 10px;
+            font-size: 14px;
+            color: #384563;
+        }
+
+        .crop-status.error {
+            color: #b42318;
+        }
+
+        .crop-status.success {
+            color: #067647;
+        }
+
+        @media (max-width: 768px) {
+            .crop-actions {
+                grid-template-columns: 1fr;
+            }
+        }
     </style>
 </head>
 <body>
@@ -247,6 +371,36 @@
             <div class="download-complete hidden" id="completeSection">
                 <h3>Download Complete!</h3>
                 <div id="downloadLink"></div>
+                <div class="crop-section hidden" id="cropSection">
+                    <h4>Advanced Crop & Download</h4>
+                    <div class="crop-preview">
+                        <video id="cropPreviewVideo" controls class="hidden"></video>
+                        <audio id="cropPreviewAudio" controls class="hidden"></audio>
+                        <img id="cropWaveform" alt="Audio waveform preview" class="hidden">
+                    </div>
+                    <div class="crop-ruler">
+                        <div class="crop-track"></div>
+                        <div class="crop-track-fill" id="cropTrackFill"></div>
+                        <input type="range" id="cropStartRange" min="0" max="0" step="0.1" value="0">
+                        <input type="range" id="cropEndRange" min="0" max="0" step="0.1" value="0">
+                    </div>
+                    <div class="crop-input-grid">
+                        <div>
+                            <label for="cropStartInput">Start Time (sec or HH:MM:SS)</label>
+                            <input type="text" id="cropStartInput" value="0">
+                        </div>
+                        <div>
+                            <label for="cropEndInput">End Time (sec or HH:MM:SS)</label>
+                            <input type="text" id="cropEndInput" value="0">
+                        </div>
+                    </div>
+                    <div class="crop-actions">
+                        <button type="button" id="previewCropBtn">Preview Crop</button>
+                        <button type="button" id="downloadCropVideoBtn">Download Cropped Video</button>
+                        <button type="button" id="downloadCropAudioBtn">Download Cropped Audio</button>
+                    </div>
+                    <div class="crop-status" id="cropStatus"></div>
+                </div>
                 <button class="new-download-btn" onclick="resetForm()">Download Another File</button>
             </div>
 
@@ -275,6 +429,10 @@
         let lastDownloadType = 'video';
         let inlinePlayerElement = null;
         let inlinePlayerTag = null;
+        let cropCurrentFileId = null;
+        let cropDuration = 0;
+        let cropMetadata = null;
+        let cropLoopInterval = null;
         
         // Function to fetch available formats from the URL
         async function fetchAvailableFormats() {
@@ -486,6 +644,11 @@
             lastDownloadType = 'video';
             inlinePlayerElement = null;
             inlinePlayerTag = null;
+            cropCurrentFileId = null;
+            cropDuration = 0;
+            cropMetadata = null;
+            clearCropPreviewLoop();
+            hideCropSection();
         }
 
         // Fake fetching progress for 5 seconds
@@ -561,6 +724,260 @@
             playerHolder.id = 'inlinePlayer';
             playerHolder.className = 'media-preview hidden';
             container.appendChild(playerHolder);
+
+            setupCropModule(downloadId);
+        }
+
+        function hideCropSection() {
+            const cropSection = document.getElementById('cropSection');
+            if (cropSection) {
+                cropSection.classList.add('hidden');
+            }
+            const status = document.getElementById('cropStatus');
+            if (status) {
+                status.className = 'crop-status';
+                status.textContent = '';
+            }
+        }
+
+        function formatCropTime(seconds) {
+            const total = Math.max(0, Number(seconds) || 0);
+            const hrs = Math.floor(total / 3600);
+            const mins = Math.floor((total % 3600) / 60);
+            const secs = total % 60;
+            const base = `${String(mins).padStart(2, '0')}:${secs.toFixed(1).padStart(4, '0')}`;
+            return hrs > 0 ? `${hrs}:${base}` : `${mins}:${secs.toFixed(1).padStart(4, '0')}`;
+        }
+
+        function parseCropTimeInput(value) {
+            const text = String(value || '').trim();
+            if (!text) return NaN;
+            if (text.includes(':')) {
+                const parts = text.split(':').map(part => part.trim());
+                if (parts.some(part => part === '')) return NaN;
+                let total = 0;
+                for (const part of parts) {
+                    const parsed = Number(part);
+                    if (Number.isNaN(parsed)) return NaN;
+                    total = (total * 60) + parsed;
+                }
+                return total;
+            }
+            return Number(text);
+        }
+
+        function setCropStatus(message, type = '') {
+            const status = document.getElementById('cropStatus');
+            if (!status) return;
+            status.className = `crop-status${type ? ` ${type}` : ''}`;
+            status.textContent = message || '';
+        }
+
+        function updateCropTrackFill() {
+            const startRange = document.getElementById('cropStartRange');
+            const endRange = document.getElementById('cropEndRange');
+            const fill = document.getElementById('cropTrackFill');
+            if (!startRange || !endRange || !fill || cropDuration <= 0) return;
+            const start = Number(startRange.value);
+            const end = Number(endRange.value);
+            const left = (start / cropDuration) * 100;
+            const width = ((end - start) / cropDuration) * 100;
+            fill.style.left = `${Math.max(0, left)}%`;
+            fill.style.width = `${Math.max(0, width)}%`;
+        }
+
+        function syncCropInputsFromRanges() {
+            const startRange = document.getElementById('cropStartRange');
+            const endRange = document.getElementById('cropEndRange');
+            const startInput = document.getElementById('cropStartInput');
+            const endInput = document.getElementById('cropEndInput');
+            if (!startRange || !endRange || !startInput || !endInput) return;
+            startInput.value = formatCropTime(Number(startRange.value));
+            endInput.value = formatCropTime(Number(endRange.value));
+            updateCropTrackFill();
+        }
+
+        function clampCropRanges(changed = 'start') {
+            const startRange = document.getElementById('cropStartRange');
+            const endRange = document.getElementById('cropEndRange');
+            if (!startRange || !endRange) return;
+            let start = Number(startRange.value);
+            let end = Number(endRange.value);
+            const minGap = 0.1;
+            if (changed === 'start' && start > end - minGap) {
+                start = Math.max(0, end - minGap);
+            }
+            if (changed === 'end' && end < start + minGap) {
+                end = Math.min(cropDuration, start + minGap);
+            }
+            startRange.value = String(Math.max(0, start));
+            endRange.value = String(Math.min(cropDuration, end));
+            syncCropInputsFromRanges();
+        }
+
+        function applyCropInputsToRanges() {
+            const startInput = document.getElementById('cropStartInput');
+            const endInput = document.getElementById('cropEndInput');
+            const startRange = document.getElementById('cropStartRange');
+            const endRange = document.getElementById('cropEndRange');
+            if (!startInput || !endInput || !startRange || !endRange) return;
+
+            const parsedStart = parseCropTimeInput(startInput.value);
+            const parsedEnd = parseCropTimeInput(endInput.value);
+            if (Number.isNaN(parsedStart) || Number.isNaN(parsedEnd)) {
+                setCropStatus('Use seconds or HH:MM:SS for start/end time.', 'error');
+                return;
+            }
+            const safeStart = Math.max(0, Math.min(parsedStart, cropDuration));
+            const safeEnd = Math.max(0, Math.min(parsedEnd, cropDuration));
+            startRange.value = String(safeStart);
+            endRange.value = String(safeEnd);
+            clampCropRanges('end');
+            setCropStatus('');
+        }
+
+        function getActiveCropMediaElement() {
+            if (cropMetadata?.has_video) {
+                return document.getElementById('cropPreviewVideo');
+            }
+            return document.getElementById('cropPreviewAudio');
+        }
+
+        function clearCropPreviewLoop() {
+            if (cropLoopInterval) {
+                clearInterval(cropLoopInterval);
+                cropLoopInterval = null;
+            }
+        }
+
+        function previewCroppedSegment() {
+            const media = getActiveCropMediaElement();
+            const start = Number(document.getElementById('cropStartRange').value);
+            const end = Number(document.getElementById('cropEndRange').value);
+            if (!media || Number.isNaN(start) || Number.isNaN(end) || end <= start) {
+                setCropStatus('Please choose a valid crop range first.', 'error');
+                return;
+            }
+            clearCropPreviewLoop();
+            media.currentTime = start;
+            media.play().catch(() => {});
+            cropLoopInterval = setInterval(() => {
+                if (media.currentTime >= end || media.ended) {
+                    media.currentTime = start;
+                    media.play().catch(() => {});
+                }
+            }, 120);
+            setCropStatus('Previewing selected crop segment in a loop.');
+        }
+
+        async function downloadCroppedMedia(outputType) {
+            if (!cropCurrentFileId) return;
+            applyCropInputsToRanges();
+            const start = Number(document.getElementById('cropStartRange').value);
+            const end = Number(document.getElementById('cropEndRange').value);
+            if (end <= start) {
+                setCropStatus('End time must be greater than start time.', 'error');
+                return;
+            }
+
+            const allButtons = [
+                document.getElementById('previewCropBtn'),
+                document.getElementById('downloadCropVideoBtn'),
+                document.getElementById('downloadCropAudioBtn')
+            ];
+            allButtons.forEach(btn => btn && (btn.disabled = true));
+            setCropStatus('Processing crop on server...', '');
+
+            try {
+                const response = await fetch('/crop', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        file_id: cropCurrentFileId,
+                        start_time: start,
+                        end_time: end,
+                        output_type: outputType
+                    })
+                });
+
+                if (!response.ok) {
+                    const err = await response.json().catch(() => ({}));
+                    throw new Error(err.error || 'Crop processing failed');
+                }
+
+                const blob = await response.blob();
+                const disposition = response.headers.get('Content-Disposition') || '';
+                const match = disposition.match(/filename="?([^"]+)"?/);
+                const filename = match ? match[1] : `cropped.${outputType === 'video' ? 'mp4' : 'mp3'}`;
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(url);
+                setCropStatus('Cropped file is ready and downloading.', 'success');
+            } catch (error) {
+                setCropStatus(error.message, 'error');
+            } finally {
+                allButtons.forEach(btn => btn && (btn.disabled = false));
+            }
+        }
+
+        async function setupCropModule(downloadId) {
+            hideCropSection();
+            clearCropPreviewLoop();
+            const cropSection = document.getElementById('cropSection');
+            const video = document.getElementById('cropPreviewVideo');
+            const audio = document.getElementById('cropPreviewAudio');
+            const waveform = document.getElementById('cropWaveform');
+            const videoButton = document.getElementById('downloadCropVideoBtn');
+            const audioButton = document.getElementById('downloadCropAudioBtn');
+
+            try {
+                const response = await fetch(`/crop_preview/${encodeURIComponent(downloadId)}`);
+                const data = await response.json();
+                if (!response.ok) {
+                    throw new Error(data.error || 'Unable to prepare crop preview');
+                }
+                cropCurrentFileId = data.file_id;
+                cropDuration = Math.max(Number(data.duration) || 0, 0);
+                cropMetadata = data;
+
+                const startRange = document.getElementById('cropStartRange');
+                const endRange = document.getElementById('cropEndRange');
+                startRange.max = String(cropDuration);
+                endRange.max = String(cropDuration);
+                startRange.value = '0';
+                endRange.value = String(cropDuration);
+                syncCropInputsFromRanges();
+
+                video.classList.add('hidden');
+                audio.classList.add('hidden');
+                waveform.classList.add('hidden');
+
+                if (data.has_video) {
+                    video.src = data.preview_stream_url || `/play_file/${downloadId}`;
+                    if (data.poster_url) {
+                        video.poster = data.poster_url;
+                    }
+                    video.classList.remove('hidden');
+                } else {
+                    audio.src = data.preview_stream_url || `/play_file/${downloadId}`;
+                    audio.classList.remove('hidden');
+                    if (data.waveform_url) {
+                        waveform.src = data.waveform_url;
+                        waveform.classList.remove('hidden');
+                    }
+                }
+
+                videoButton.style.display = data.has_video ? '' : 'none';
+                audioButton.style.display = data.has_audio ? '' : 'none';
+                cropSection.classList.remove('hidden');
+            } catch (error) {
+                setCropStatus(error.message, 'error');
+            }
         }
 
         function playInline(downloadId) {
@@ -720,6 +1137,13 @@
         });
 
         // Initialize the page
+        document.getElementById('cropStartRange').addEventListener('input', () => clampCropRanges('start'));
+        document.getElementById('cropEndRange').addEventListener('input', () => clampCropRanges('end'));
+        document.getElementById('cropStartInput').addEventListener('change', applyCropInputsToRanges);
+        document.getElementById('cropEndInput').addEventListener('change', applyCropInputsToRanges);
+        document.getElementById('previewCropBtn').addEventListener('click', previewCroppedSegment);
+        document.getElementById('downloadCropVideoBtn').addEventListener('click', () => downloadCroppedMedia('video'));
+        document.getElementById('downloadCropAudioBtn').addEventListener('click', () => downloadCroppedMedia('audio'));
         toggleOptions();
     </script>
 </body>
